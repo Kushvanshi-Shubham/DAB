@@ -1,0 +1,6 @@
+# Secrets - environment files hold the database connection string.
+# The deploy server keeps its own copies; never commit them.
+.env
+.env.*
+backend/.env
+backend/.env.*
