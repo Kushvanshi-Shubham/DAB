@@ -9,6 +9,12 @@
   and the entity 500s until DAB is restarted. Running this on a schedule (see
   register-restart-task.ps1) keeps DAB's schema fresh automatically.
 
+  The restart is SKIPPED when the site-to-site VPN (dab-vpn-connection) is not
+  Connected: the container reaches on-prem SQL only through that tunnel and DAB
+  reads the schema at boot, so a restart without it crashes the app into a 503.
+  A container that is already running reconnects to SQL by itself once the tunnel
+  returns (incident 2026-11-02).
+
   Must run on the deploy VM (192.168.151.45) as the user that has `az login`
   cached (VM-HRMS\Administrator) — same context the deploy scripts use.
 
@@ -19,6 +25,7 @@
 $ErrorActionPreference = "Stop"
 $appName       = "my-dab-app"
 $resourceGroup = "dab-rg"
+$vpnConnection = "dab-vpn-connection"
 $verifyUrl     = "https://my-dab-app.azurewebsites.net/api/ROI_TREND_DATA_AKA?`$first=1"
 $logFile       = Join-Path $PSScriptRoot "restart-dab.log"
 
@@ -26,7 +33,11 @@ function Write-Log {
     param([string]$Message, [string]$Level = "INFO")
     $line = "[{0}] [{1}] {2}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Level, $Message
     Write-Host $line
-    Add-Content -Path $logFile -Value $line
+    # A locked log file (someone reading it over the share) must never abort the restart
+    for ($try = 1; $try -le 3; $try++) {
+        try { Add-Content -Path $logFile -Value $line -ErrorAction Stop; break }
+        catch { Start-Sleep -Milliseconds 500 }
+    }
 }
 
 # Resolve az even if it isn't on the scheduled-task PATH
@@ -41,6 +52,14 @@ if (-not $az) { Write-Log "Azure CLI (az) not found on this machine." "ERROR"; e
 $acct = & $az account show --query name -o tsv 2>$null
 if (-not $acct) { Write-Log "Not logged into Azure. Run 'az login' as this user." "ERROR"; exit 1 }
 Write-Log "Azure context: $acct"
+
+# Don't restart into a crash: without the VPN tunnel DAB can't reach SQL at startup
+$tunnel = & $az network vpn-connection show --name $vpnConnection --resource-group $resourceGroup --query connectionStatus -o tsv 2>$null
+if ($tunnel -ne "Connected") {
+    Write-Log "VPN tunnel $vpnConnection is '$tunnel' (not Connected) - skipping restart; DAB would fail to start without SQL." "WARN"
+    exit 0
+}
+Write-Log "VPN tunnel: Connected"
 
 Write-Log "Restarting $appName (RG $resourceGroup)..."
 & $az webapp restart --name $appName --resource-group $resourceGroup 2>&1 | Out-Null
